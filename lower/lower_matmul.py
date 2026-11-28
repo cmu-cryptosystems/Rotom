@@ -1,6 +1,6 @@
 from ir.dim import DimType
 from ir.he import HEOp, HETerm
-from ir.kernel import Kernel, KernelOp
+from ir.kernel import KernelOp
 from ir.layout import Layout
 from lower.layout_cts import LayoutCiphertexts, create_layout_without_dims
 from lower.lower_util import bsgs, find_sum_dim, rotate_and_sum
@@ -109,81 +109,58 @@ def lower_bsgs_matmul(env, kernel):
     dim_size = dims[roll[0]].extent
     stride = prod(dim.extent for dim in rot_rolled_kernel.layout.slot_dims[1:])
 
-    num_output_cts = kernel.layout.num_ct()
+    # The two operands hold the same ciphertexts in the same order, and the
+    # product of ciphertext `f` is rot(replicated, d) * rolled[f], where `d`
+    # is the value of the rolled piece (the diagonal) at `f`. Each ciphertext
+    # piece is read off the lhs, which holds the summed dim last:
+    #   - the diagonal: the baby and giant steps run over it
+    #   - another piece of the summed dim: an inner chunk, accumulated
+    #   - any other piece: it tells output ciphertexts apart (a batch dim, or
+    #     an output dim the plaintext holds across ciphertexts)
+    lhs_ct_dims = kernel.cs[1].layout.ct_dims
+    sum_dim = max(
+        dim.dim for dim in kernel.cs[1].layout.get_dims() if dim.dim is not None
+    )
+    diag = roll[0]
+    assert diag < len(lhs_ct_dims), "the rolled piece is held across ciphertexts"
+    lhs_indices = get_dim_indices(lhs_ct_dims)
+    inner_pieces = [
+        p for p, d in enumerate(lhs_ct_dims) if d.dim == sum_dim and p != diag
+    ]
+    output_pieces = [p for p, d in enumerate(lhs_ct_dims) if d.dim != sum_dim]
+
+    # The replicated operand's ciphertexts differ in the pieces that hold a
+    # dim. The roll only swapped its rolled piece with a replicated one, so
+    # the other pieces are those of the rot-rolled layout, in order.
     rep_ct_dims = replicated_kernel.layout.ct_dims
-    rolled_ct_dims = rolled_kernel.layout.ct_dims
-    rep_dim_indices = get_dim_indices(rep_ct_dims)
-    rolled_dim_indices = get_dim_indices(rolled_ct_dims)
-    num_rep = len(rep_dim_indices[0])
-    num_rolled = len(rolled_dim_indices[0])
-
-    # Find the inner-product group dim in replicated ct_dims (non-replicated dim).
-    # This groups a's columns (shared dimension) — each inner chunk uses a different group.
-    rep_inner_dim_idx = None
-    for i, d in enumerate(rep_ct_dims):
-        if d.dim is not None:
-            rep_inner_dim_idx = i
-            break
-
-    # In rolled ct_dims, identify:
-    #   - diagonal dim (extent == dim_size, used by BSGS baby/giant steps)
-    #   - output dim (matches the output layout's ct_dims by dim and extent)
-    #   - inner chunk dims (remaining — need to accumulate over these)
-    output_ct_dims = kernel.layout.ct_dims
-    diag_dim_idx = None
-    rolled_output_dim_idx = None
-    inner_dim_indices = []
-    for idx, d in enumerate(rolled_ct_dims):
-        if diag_dim_idx is None and d.extent == dim_size:
-            diag_dim_idx = idx
-        elif (
-            rolled_output_dim_idx is None
-            and d.dim is not None
-            and any(od.dim == d.dim and od.extent == d.extent for od in output_ct_dims)
-        ):
-            rolled_output_dim_idx = idx
-        else:
-            inner_dim_indices.append(idx)
-
-    # Replicated ct lookup: inner_chunk_index -> first replicated ct index for that group.
-    # Each inner chunk k uses a different column group of the input.
+    rep_indices = get_dim_indices(rep_ct_dims)
+    rep_pieces = [p for p, d in enumerate(rep_ct_dims) if d.dim is not None]
     rep_lookup = {}
-    if rep_inner_dim_idx is not None:
-        for i in range(num_rep):
-            k = rep_dim_indices[rep_inner_dim_idx][i]
-            if k not in rep_lookup:
-                rep_lookup[k] = i
-    else:
-        rep_lookup[0] = 0
+    for i in range(len(replicated_cts)):
+        rep_lookup.setdefault(tuple(rep_indices[p][i] for p in rep_pieces), i)
+    rot_ct_dims = rot_rolled_kernel.layout.ct_dims
+    rot_indices = get_dim_indices(rot_ct_dims)
+    rot_pieces = [
+        p for p, d in enumerate(rot_ct_dims) if d.dim is not None and p != diag
+    ]
 
-    # Rolled ct lookup: (output_group, diag_val, inner_chunk_vals) -> ct index
-    rolled_lookup = {}
-    for i in range(num_rolled):
-        d_val = rolled_dim_indices[diag_dim_idx][i]
-        g_val = (
-            rolled_dim_indices[rolled_output_dim_idx][i]
-            if rolled_output_dim_idx is not None
-            else 0
-        )
-        inner_val = (
-            tuple(rolled_dim_indices[idx][i] for idx in inner_dim_indices)
-            if inner_dim_indices
-            else ()
-        )
-        rolled_lookup[(g_val, d_val, inner_val)] = i
+    # (output group, inner chunk) -> the ciphertext of each diagonal
+    groups = {}
+    for f in range(len(rolled_cts)):
+        group = tuple(lhs_indices[p][f] for p in output_pieces)
+        inner = tuple(lhs_indices[p][f] for p in inner_pieces)
+        groups.setdefault(group, {}).setdefault(inner, {})[lhs_indices[diag][f]] = f
+    assert len(groups) == kernel.layout.num_ct()
 
-    inner_chunk_values = sorted(set(key[2] for key in rolled_lookup))
-
-    # Run BSGS for each output group, accumulating over inner chunks.
-    # Each inner chunk uses a different replicated ct (different input column group).
+    # Run BSGS for each output ciphertext, accumulating over inner chunks.
     cts = {}
-    for g in range(num_output_cts):
+    for g, group in enumerate(sorted(groups)):
         accumulated = None
-        for chunk_idx, inner_val in enumerate(inner_chunk_values):
-            rep_ct = replicated_cts[rep_lookup.get(chunk_idx, 0)]
-            pts = {}
-            for d in range(dim_size):
-                pts[d] = rolled_cts[rolled_lookup[(g, d, inner_val)]]
+        for inner in sorted(groups[group]):
+            by_diag = groups[group][inner]
+            rep_key = tuple(rot_indices[p][by_diag[0]] for p in rot_pieces)
+            rep_ct = replicated_cts[rep_lookup[rep_key]]
+            pts = {d: rolled_cts[by_diag[d]] for d in range(dim_size)}
             partial = bsgs(rep_ct, pts, dim_size, stride, True)
             if accumulated is None:
                 accumulated = partial
@@ -193,18 +170,16 @@ def lower_bsgs_matmul(env, kernel):
 
     # When the shared dimension spans both ct_dims (handled by BSGS rotation)
     # and slot_dims, apply rotate_and_sum for the remaining slot-level portion.
+    # A dim both operands hold is summed only if it is the summed dim: a
+    # batch dim of both is carried to the output.
     slot_sum_dims = []
     for a_dim, b_dim in zip(
         kernel.cs[1].layout.slot_dims, kernel.cs[2].layout.slot_dims
     ):
-        if a_dim.dim is not None and b_dim.dim is not None:
+        if a_dim.dim == sum_dim and b_dim.dim is not None:
             slot_sum_dims.append(a_dim)
 
     if slot_sum_dims:
-        kernel_cs = [cs for cs in kernel.cs if isinstance(cs, Kernel)]
-        sum_dim = max(
-            dim.dim for dim in kernel_cs[0].layout.get_dims() if dim.dim is not None
-        )
         intermediate_dims = []
         for ct_dim in kernel.cs[1].layout.ct_dims:
             if ct_dim.dim != sum_dim:
