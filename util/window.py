@@ -132,8 +132,10 @@ def dim_positions(layout, dim, extent):
 
 
 _INDEX_CACHE = {}
+_CT_INDEX_CACHE = {}
 
-
+# often the full table of indices at all positions is not needed, only the slice of one ciphertext
+# in that case, it is better to use ct_position_indices, which only constructs the slice and uses less memory
 def position_indices(layout, shape):
     """The tensor index held at each position of `layout`.
 
@@ -148,6 +150,22 @@ def position_indices(layout, shape):
         return _INDEX_CACHE[key]
     n = int(layout.n)
     positions = np.arange(layout.num_ct() * n, dtype=np.int64)
+    index = _indices_at(layout, shape, positions)
+    # A table is a few MB per ciphertext; a kernel needs two at a time.
+    if len(_INDEX_CACHE) >= 4:
+        _INDEX_CACHE.clear()
+    _INDEX_CACHE[key] = index
+    return index
+
+def _indices_at(layout, shape, positions):
+    """The tensor index held at `positions` (ct * n + slot) of `layout`,
+    -1 where it holds none.
+
+    Returns:
+        A ``(len(positions), len(shape))`` array, row ``ct * n + slot``. A row
+        is -1 where the position holds no element (a gap, padding past `shape`).
+    """
+    n = int(layout.n)
     index = np.zeros((positions.shape[0], len(shape)), dtype=np.int32)
     held = np.ones(positions.shape[0], dtype=bool)
     for dims, coord in (
@@ -162,12 +180,26 @@ def position_indices(layout, shape):
                 index[:, piece.dim] += digit * piece.stride
     held &= (index < np.asarray(shape, dtype=np.int64)).all(axis=1)
     index[~held] = -1
-    # A table is a few MB per ciphertext; a kernel needs two at a time.
-    if len(_INDEX_CACHE) >= 4:
-        _INDEX_CACHE.clear()
-    _INDEX_CACHE[key] = index
     return index
 
+def ct_position_indices(layout, shape, ct):
+    """The rows of ``position_indices`` for one ciphertext: ``(n, len(shape))``.
+
+    A layout over many ciphertexts (a conv's ``Z``) has a table far larger
+    than the one ciphertext a group reads.
+    """
+    shape = tuple(int(s) for s in shape)
+    ct = int(ct)
+    key = (layout.layout_str(), int(layout.n), shape, ct)
+    if key in _CT_INDEX_CACHE:
+        return _CT_INDEX_CACHE[key]
+    n = int(layout.n)
+    positions = np.arange(ct * n, (ct + 1) * n, dtype=np.int64)
+    index = _indices_at(layout, shape, positions)
+    if len(_CT_INDEX_CACHE) >= 64:
+        _CT_INDEX_CACHE.clear()
+    _CT_INDEX_CACHE[key] = index
+    return index
 
 def _label_terms(window, in_layout, z_layout, z_dim):
     """One label's share of a pair's group: every (``Z`` ciphertext, input
@@ -384,10 +416,9 @@ class GroupWeights:
         window = self.window
         spec = window.spec
         n = self.n
-        z = position_indices(self.z_layout, window.z_shape)
-        z = z[self.z_ct * n : (self.z_ct + 1) * n]
-        x = position_indices(self.in_layout, window.in_shape)
-        x = np.roll(x[self.in_ct * n : (self.in_ct + 1) * n], -self.shift, axis=0)
+        z = ct_position_indices(self.z_layout, window.z_shape, self.z_ct)
+        x = ct_position_indices(self.in_layout, window.in_shape, self.in_ct)
+        x = np.roll(x, -self.shift, axis=0)
 
         related = (z[:, 0] >= 0) & (x[:, 0] >= 0)
         values = {label: z[:, i] for i, label in enumerate(window.z_labels)}
@@ -512,8 +543,8 @@ def relayout_mask(in_layout, out_layout, key):
     n = int(out_layout.n)
     out_ct, in_ct, shift = (int(k) for k in key)
     shape = layout_shape(out_layout)
-    out = position_indices(out_layout, shape)[out_ct * n : (out_ct + 1) * n]
-    source = position_indices(in_layout, shape)[in_ct * n : (in_ct + 1) * n]
+    out = ct_position_indices(out_layout, shape, out_ct)
+    source = ct_position_indices(in_layout, shape, in_ct)
     source = np.roll(source, -shift, axis=0)
     return ((out[:, 0] >= 0) & (out == source).all(axis=1)).astype(int).tolist()
 
